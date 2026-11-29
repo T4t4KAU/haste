@@ -68,3 +68,181 @@ CPU correctness suite to Metal Target. Data and runner are in
 README now distinguishes actual symbols, mode behavior, historical benchmark
 scripts, experimental reverse placement and unimplemented adaptive scheduling.
 No inference algorithm or default configuration was changed for this inventory.
+
+## AMD Vulkan and shared runtime (2026-11-29)
+
+The common scheduler now depends on `Runtime`, not llama.cpp/Metal handles.
+CPU, Metal, and Vulkan device selection live in the llama.cpp runtime
+implementation. No alternative AMD-specific speculative scheduling algorithm was
+introduced. Device selection errors do not silently fall back to CPU.
+
+Test machine: Ryzen AI MAX+ 395 / Radeon 8060S (RADV GFX1151), Ubuntu 24.04,
+Mesa 25.2.8. llama.cpp source archive: `08659901c43b51de735740f1cf61bb82fbe0c4e4`.
+Built with GCC, Vulkan, and an isolated extracted Vulkan/SPIR-V development setup;
+no system drivers changed. The source archive has no Git metadata, so runtime JSON
+reports `unknown-source-archive`. Build and tests are in
+`/home/sdnware/haste-amd-dev` on the AMD test host.
+
+Validation command:
+
+```sh
+python3 scripts/evaluate.py --binary build-vulkan/haste-cli \
+  --target /home/sdnware/haste-experiment/models/Qwen3-8B-Q8_0.gguf \
+  --draft /home/sdnware/haste-experiment/models/Qwen3-0.6B-Q8_0.gguf \
+  --gpu-device vulkan --target-device both --quick --tokens 16 --threads 4 \
+  --timeout 240 --output results/amd-accurate
+```
+
+- Local core tests and remote CTest passed, including backend/index parsing.
+- Both AR baselines and all four speculative modes in CPU/Vulkan and Vulkan/CPU
+  placement completed: 10 runs. All eight speculative outputs matched the 16
+  token IDs of their same-target-backend AR baseline.
+- First-tree independent-path self-check passed for both placements: maximum
+  absolute logit error 0.0 on CPU, 0.0036182403564453125 on Vulkan.
+- SSD and HASTE recorded overlapping synchronized host forward intervals in both
+  placements. This is not a GPU hardware utilization measurement.
+- Unavailable `vulkan:99` and `metal` selections exited with a clear error
+  in this Vulkan-only build, without CPU fallback.
+- Python runners compile, and tuning runner accepts explicit backend/model paths.
+
+The native Vulkan fast path initially failed the tree self-check at node 11
+(expected token 9625, actual 15344, maximum observed absolute error 0.691845).
+Disabling FP16 and cooperative matrices before backend initialization made the
+same check pass. This is the default `--vulkan-kernels accurate` configuration;
+`optimized` preserves the native/environment-selected path and is not validated
+for tree correctness on this host. The two switches were tested together; this
+experiment does not isolate which kernel caused the discrepancy.
+
+These are short single-prompt smoke tests, not a broad accuracy evaluation or
+performance benchmark. Apple/Metal was retained but not rebuilt on Apple hardware
+in this change. No claim of a universal speculative-decoding speedup is made.
+
+## Runtime overhead isolation (AMD, 2026-11-29)
+
+Removed per-decode llama_batch allocation/free, shared trace mutex/JSON creation,
+and in-loop round JSON construction. Target/Draft own independent typed event
+buffers, read after join. Default output is buffered until timing ends; explicit
+`--stream-output` restores live emission. Full vocabulary confidence diagnostics
+are now opt-in with `--diagnostics`; greedy argmax and self-check remain unchanged.
+No K/F, KV policy, probability arithmetic, or model kernel changes were made.
+`generation_ms` and `decode_ms` exclude deferred formatting/output; `ttft_ms` is
+compute readiness, not buffered delivery latency. Model hashing/loading remains
+outside these metrics, as before. These metrics are not process wall time.
+
+Validation: local core tests and remote CTest pass. Thirteen real-model checks
+cover both placements and all five modes at 16 tokens, tree/path self-checks,
+diagnostic/stream output equivalence, and an 80-line prompt with multi-batch
+prefill followed by small decode batches. All match same-backend AR.
+
+Performance: Qwen3-8B Q8 Target / Qwen3-0.6B Q8 Draft, Vulkan accurate, CPU
+reference, four CPU threads, SSD K=2/F=1, 128 output tokens. Old binary retained
+before edits; new/old configurations randomized and interleaved, with per-prompt
+warmups and three measured repeats. Two prompts, all output tokens identical to
+old Vulkan AR. Thirty measured runs; 53 including checks and warmups.
+
+| Configuration | English median tok/s | Chinese median tok/s |
+|---|---:|---:|
+| Old GPU AR | 25.273 | 25.527 |
+| New GPU AR | 26.086 | 26.067 |
+| Old GPU Target SSD | 27.211 | 29.522 |
+| New GPU Target SSD | 26.999 | 30.315 |
+| New SSD, persistent CPU pool (`--cpu-poll 0`) | 27.918 | 29.384 |
+
+SSD's default improvement is not consistent across prompts; the goal is cleaner
+measurement, not a claim of universal speedup. New default SSD / new AR is 1.035x
+English and 1.163x Chinese. Persistent pooling helps English but hurts Chinese in
+this sample, so the existing default `--cpu-poll -1` is retained. Host contention,
+thermal state, and numerical kernel overhead are not eliminated by this change;
+these short three-repeat results are not statistical significance claims.
+
+Reproducible experiment runner: `work/runtime_opt_study.py`; raw logs and summary:
+`results/runtime-opt/` (ignored). Remote copies are under
+`/home/sdnware/haste-amd-dev`. Apple code was not rebuilt on Apple hardware.
+
+## Execution-parameter probe (AMD, 2026-11-29)
+
+Kept Vulkan accurate Target, SSD K=2/F=1, nodes=16 and Target threads=4.
+Screened 16 CPU Draft configurations on one English prompt (128 tokens):
+threads 1/2/4/8/16; persistent pools with poll 0/50 at 4/8 threads; linear
+verification KV at 4/8 threads; optimized CPU kernels at 4/8/16 threads;
+and optimized kernels plus linear KV at 4/8 threads. This is a bounded screen,
+not an exhaustive factorial search. All screened outputs matched Vulkan AR.
+
+The fastest screen candidate was Draft threads=8, CPU optimized kernels,
+poll=-1, tree KV. Fixed this candidate before testing Chinese and code prompts.
+For each of three prompts, warmed AR, control SSD (4 threads/reference), and
+selected SSD, then randomized their order for three measured repeats:
+
+| Prompt | GPU AR | Control SSD | Selected SSD | Selected / AR |
+|---|---:|---:|---:|---:|
+| English | 26.110 | 27.617 | 29.961 | 1.147x |
+| Chinese | 26.022 | 29.302 | 31.904 | 1.226x |
+| Code completion | 26.143 | 37.206 | 44.543 | 1.704x |
+
+Values are median decode tokens/s for 128 generated tokens. All tokens matched
+same-setting GPU AR in every run. A separate single 512-token English check
+also matched: GPU AR 25.956 tok/s, selected SSD 30.361 tok/s (1.170x).
+There were 56 runs in total (screening, warmups, repeats, long-output check),
+no process failures and no output mismatches. The selected execution parameters
+improved over control SSD by 8.5%, 8.9%, and 19.7% respectively. They do not
+establish a global optimum or broad numerical equivalence of optimized CPU
+Target inference; only CPU Draft was changed with Vulkan Target fixed.
+
+Reproduce selected settings by adding:
+
+```sh
+--mode ssd --target-device vulkan --draft-device cpu \
+--threads 4 --draft-threads 8 --cpu-kernels optimized \
+--cpu-poll -1 --chain-kv tree --depth 2 --fanout 1 --vulkan-kernels accurate
+```
+
+Defaults and implementation were not changed by this probe. Raw experiment
+runner is `work/runtime_probe.py`, results `results/runtime-probe/` (ignored).
+Machine had other workloads (load average about 7 and 20 GiB available RAM at
+start); OS governor, other processes, and power settings were not changed.
+Throughput comparisons are interleaved, not measurements on an isolated host.
+
+## Primary code suite and GSM8K diagnostic (AMD, 2026-11-29)
+
+Code is now the primary performance benchmark (`benchmarks/code-primary.json`,
+version 1). Three raw Python completion prompts: binary search, merge sort,
+balanced parentheses. Each generates 128 tokens; three interleaved AR/SSD repeats
+per prompt, after warmup. This is not HumanEval, executable correctness, or pass@k.
+No generated code is executed. Keep the suite fixed during subsequent tuning.
+
+Same execution configuration as the previous selected probe: Target Vulkan
+accurate, Draft CPU optimized, Target threads=4, Draft threads=8, K=2/F=1,
+nodes=16, tree KV, cpu-poll=-1. Baseline is the same GPU Target without Draft.
+All measurements use greedy decoding; no model or scheduling implementation changed.
+
+GSM8K is secondary. Downloaded the official OpenAI `grade-school-math` test.jsonl
+(1319 rows), then sampled 12 without replacement using Python Random(20261129).
+Zero-based indices: 47, 54, 92, 160, 321, 325, 397, 605, 627, 808, 870, 1281.
+Dataset SHA256: 3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14.
+Used the official Qwen3-8B Jinja chat template with enable_thinking=False,
+one user turn, zero-shot, asking for a concise calculation and `#### NUMBER`.
+The full rendered prompts and template snapshot are retained. Gold answers were
+never supplied to inference. Each question ran once per mode in randomized paired
+order, at most 512 tokens; math warmup excluded. Decimal-normalized final answer
+matching counts missing answers as incorrect. This is not the full GSM8K score
+and does not follow Qwen's recommended stochastic sampling configuration.
+
+| Domain | AR pooled tok/s | SSD pooled tok/s | Pooled speedup | Median paired speedup |
+|---|---:|---:|---:|---:|
+| Code, 3 prompts x 3 repeats | 26.131 | 44.361 | 1.698x | 1.672x |
+| GSM8K, 12 sampled questions | 26.030 | 38.962 | 1.497x | 1.502x |
+
+Pooled throughput is total decoded tokens / total decode time, excluding the
+first token of each run. All 21 measured pairs matched exactly at the token level.
+Both modes scored 12/12 on the math sample, with zero missing answers and zero
+512-token cap hits. Math generation time including prefill totaled 70.350 s for
+AR versus 48.680 s for SSD (~30.8% lower), excluding model load/hash/output I/O.
+There were 46 runs including four warmups. No parameter selection used math test
+answers. Three raw code prompts versus zero-shot non-thinking math is a workload
+comparison, not an isolated causal test of the domain or a broad quality claim.
+
+Runner: `scripts/benchmark_domains.py`; benchmark definition:
+`benchmarks/code-primary.json`; ignored raw data and results:
+`results/gsm8k-probe/`. Source URLs and content hashes are in `data/source.json`.
+Official sources: https://github.com/openai/grade-school-math and
+https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json .

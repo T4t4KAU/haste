@@ -1,0 +1,15 @@
+{
+  "role": "primary performance benchmark",
+  "version": 1,
+  "tokens": 128,
+  "repeats": 3,
+  "format": "raw Python completion; no chat template",
+  "metric": "paired decode throughput versus Vulkan Target AR; exact token equality",
+  "quality_scope": "No execution or pass@k claim; these are performance prompts, not a full coding benchmark.",
+  "cases": [
+    {"id": "binary_search", "prompt": "def binary_search(arr, target):\n    "},
+    {"id": "merge_sort", "prompt": "def merge_sort(arr):\n    "},
+    {"id": "balanced_parentheses", "prompt": "def is_balanced_parentheses(text):\n    "}
+  ],
+  "ssd": {"target_device": "vulkan", "draft_device": "cpu", "threads": 4, "draft_threads": 8, "cpu_kernels": "optimized", "vulkan_kernels": "accurate", "depth": 2, "fanout": 1, "nodes": 16, "chain_kv": "tree", "cpu_poll": -1}
+}

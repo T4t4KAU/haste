@@ -1,265 +1,75 @@
 #include "haste/engine.hpp"
-#include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "haste/core.hpp"
-#include "llama.h"
+#include "haste/runtime.hpp"
 #include "nlohmann/json.hpp"
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <numeric>
 #include <set>
 #include <sys/resource.h>
 #include <thread>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
-#include <Accelerate/Accelerate.h>
 #else
 #include <openssl/sha.h>
 #endif
 #include <iomanip>
 #include <sstream>
 namespace haste {
-void configure_reference_cpu(llama_context *ctx);
 using Json = nlohmann::ordered_json;
 using Clock = std::chrono::steady_clock;
 static double now() {
     return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
 }
 struct Trace {
+    struct Event {
+        const char *name;
+        double start, end;
+        uint64_t round;
+        int count;
+    };
     double origin = now();
-    std::mutex mutex;
-    Json events = Json::array();
+    // One writer per buffer. Read only after the draft worker has joined.
+    std::vector<Event> target_events, draft_events;
+    explicit Trace(int tokens) {
+        target_events.reserve(size_t(tokens) * 4);
+        draft_events.reserve(size_t(tokens) * 32);
+    }
     void add(const char *name, double start, uint64_t round, int count = 0) {
-        std::lock_guard<std::mutex> l(mutex);
-        events.push_back({{"name", name},
-                          {"start_ms", start - origin},
-                          {"end_ms", now() - origin},
-                          {"round", round},
-                          {"count", count}});
+        const double end = now();
+        auto &events = std::this_thread::get_id() == owner ? target_events : draft_events;
+        events.push_back({name, start - origin, end - origin, round, count});
     }
-};
-struct Row {
-    Token token;
-    int pos;
-    std::vector<int> seqs;
-    bool output = true;
-};
-class Runtime {
-  public:
-    llama_model *model = nullptr;
-    llama_context *ctx = nullptr;
-    const llama_vocab *vocab = nullptr;
-    double top_ms = 0;
-    bool vector_softmax = false;
-    std::vector<double> exp_input, exp_output;
-    ggml_threadpool_t pool = nullptr;
-    int sequences;
-    int batch_size = 512;
-    Runtime(const std::string &path, const std::string &device, const Config &c, int nseq, int cells)
-        : sequences(nseq) {
-        vector_softmax = c.draft_softmax == "accelerate";
-        auto mp = llama_model_default_params();
-        ggml_backend_dev_t devices[2] = {nullptr, nullptr};
-        if (device != "cpu") {
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                auto d = ggml_backend_dev_get(i);
-                if (std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d))) == "MTL") {
-                    devices[0] = d;
-                    break;
-                }
-            }
-            if (!devices[0])
-                throw std::runtime_error(device + " device not available");
-            mp.n_gpu_layers = -1;
-        } else
-            mp.n_gpu_layers = 0;
-        mp.devices = devices;
+    Json serialize() const {
+        auto events = target_events;
+        events.insert(events.end(), draft_events.begin(), draft_events.end());
+        std::stable_sort(events.begin(), events.end(),
+                         [](const Event &a, const Event &b) { return a.end < b.end; });
+        Json result = Json::array();
+        for (const auto &e : events)
+            result.push_back({{"name", e.name},
+                              {"start_ms", e.start},
+                              {"end_ms", e.end},
+                              {"round", e.round},
+                              {"count", e.count}});
+        return result;
+    }
 
-        model = llama_model_load_from_file(path.c_str(), mp);
-        if (!model)
-            throw std::runtime_error("cannot load " + path);
-        auto cp = llama_context_default_params();
-        cp.n_ctx = cells;
-        cp.n_batch = batch_size;
-        cp.n_ubatch = batch_size;
-        cp.n_seq_max = nseq;
-        cp.kv_unified = true;
-        cp.n_threads = c.threads;
-        cp.n_threads_batch = c.threads;
-        cp.offload_kqv = device != "cpu";
-        cp.op_offload = device != "cpu";
-        cp.type_k = GGML_TYPE_F16;
-        cp.type_v = GGML_TYPE_F16;
-        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        ctx = llama_init_from_model(model, cp);
-        if (!ctx) {
-            llama_model_free(model);
-            model = nullptr;
-            throw std::runtime_error("cannot create context");
-        }
-        if (device == "cpu" && c.cpu_kernels == "reference")
-            configure_reference_cpu(ctx);
-        if (device == "cpu" && c.cpu_poll >= 0) {
-            auto params = ggml_threadpool_params_default(c.threads);
-            params.poll = c.cpu_poll;
-            pool = ggml_threadpool_new(&params);
-            if (!pool) {
-                llama_free(ctx);
-                llama_model_free(model);
-                throw std::runtime_error("cannot create CPU threadpool");
-            }
-            llama_attach_threadpool(ctx, pool, pool);
-        }
-        vocab = llama_model_get_vocab(model);
-    }
-    ~Runtime() {
-        if (ctx)
-            llama_free(ctx);
-        if (pool)
-            ggml_threadpool_free(pool);
-        if (model)
-            llama_model_free(model);
-    }
-    Runtime(const Runtime &) = delete;
-    Runtime &operator=(const Runtime &) = delete;
-    llama_memory_t memory() {
-        return llama_get_memory(ctx);
-    }
-    void clear() {
-        llama_memory_clear(memory(), false);
-    }
-    void remove(int seq, int begin = -1) {
-        if (!llama_memory_seq_rm(memory(), seq, begin, -1))
-            throw std::runtime_error("KV rollback failed");
-    }
-    void copy(int from, int to) {
-        llama_memory_seq_cp(memory(), from, to, -1, -1);
-    }
-    void keep(int seq) {
-        llama_memory_seq_keep(memory(), seq);
-    }
-    void decode(const std::vector<Row> &rows) {
-        if (rows.empty() || rows.size() > size_t(batch_size))
-            throw std::runtime_error("invalid batch size");
-        auto b = llama_batch_init(int(rows.size()), 0, sequences);
-        b.n_tokens = int(rows.size());
-        for (size_t i = 0; i < rows.size(); ++i) {
-            b.token[i] = rows[i].token;
-            b.pos[i] = rows[i].pos;
-            b.n_seq_id[i] = int(rows[i].seqs.size());
-            b.logits[i] = rows[i].output;
-            std::copy(rows[i].seqs.begin(), rows[i].seqs.end(), b.seq_id[i]);
-        }
-        int rc = llama_decode(ctx, b);
-        llama_synchronize(ctx);
-        llama_batch_free(b);
-        if (rc)
-            throw std::runtime_error("llama_decode failed: " + std::to_string(rc));
-    }
-    std::vector<Token> tokenize(const std::string &s) {
-        int n = llama_tokenize(vocab, s.data(), int(s.size()), nullptr, 0, true, true);
-        if (n == 0)
-            throw std::runtime_error("empty prompt");
-        std::vector<Token> t(size_t(std::abs(n)));
-        n = llama_tokenize(vocab, s.data(), int(s.size()), t.data(), int(t.size()), true, true);
-        if (n < 0)
-            throw std::runtime_error("tokenization failed");
-        t.resize(n);
-        return t;
-    }
-    std::string piece(Token t) {
-        char b[256];
-        int n = llama_token_to_piece(vocab, t, b, sizeof(b), 0, false);
-        if (n >= 0)
-            return std::string(b, n);
-        std::string s(-n, '\0');
-        llama_token_to_piece(vocab, t, s.data(), int(s.size()), 0, false);
-        return s;
-    }
-    bool eog(Token t) {
-        return llama_vocab_is_eog(vocab, t);
-    }
-    Token argmax(int row) {
-        auto p = llama_get_logits_ith(ctx, row);
-        return int(std::max_element(p, p + llama_vocab_n_tokens(vocab)) - p);
-    }
-    std::vector<float> logits(int row) {
-        auto p = llama_get_logits_ith(ctx, row);
-        return {p, p + llama_vocab_n_tokens(vocab)};
-    }
-    std::vector<Candidate> top(int row, int k) {
-        const double started = now();
-        auto p = llama_get_logits_ith(ctx, row);
-        int n = llama_vocab_n_tokens(vocab);
-        k = std::min(k, n);
-        // Keep only k indices, with the worst retained candidate at the heap root.
-        // Preserve the original ordering, including lower token IDs on ties.
-        auto better = [&](int a, int b) { return p[a] == p[b] ? a < b : p[a] > p[b]; };
-        std::vector<int> ids(k);
-        std::iota(ids.begin(), ids.end(), 0);
-        std::make_heap(ids.begin(), ids.end(), better);
-        for (int i = k; i < n; ++i) {
-            if (better(i, ids.front())) {
-                std::pop_heap(ids.begin(), ids.end(), better);
-                ids.back() = i;
-                std::push_heap(ids.begin(), ids.end(), better);
-            }
-        }
-        std::sort_heap(ids.begin(), ids.end(), better);
-        double total = 0, max = p[ids[0]];
-#ifdef __APPLE__
-        if (vector_softmax) {
-            exp_input.resize(n);
-            exp_output.resize(n);
-            for (int i = 0; i < n; ++i) exp_input[i] = double(p[i]) - max;
-            vvexp(exp_output.data(), exp_input.data(), &n);
-            // Keep the original sequential double-precision reduction order.
-            for (int i = 0; i < n; ++i) total += exp_output[i];
-        } else
-#endif
-        {
-            for (int i = 0; i < n; ++i)
-                total += std::exp(double(p[i]) - max);
-        }
-        std::vector<Candidate> out;
-        for (int i = 0; i < k; ++i)
-            out.push_back({ids[i], std::exp(double(p[ids[i]]) - max) / total});
-        top_ms += now() - started;
-        return out;
-    }
-    void prefill(const std::vector<Token> &t, int seq = 0) {
-        for (size_t i = 0; i < t.size(); i += batch_size) {
-            std::vector<Row> rows;
-            for (size_t j = i; j < std::min(t.size(), i + batch_size); ++j)
-                rows.push_back({t[j], int(j), {seq}, j + 1 == t.size()});
-            decode(rows);
-        }
-    }
+  private:
+    const std::thread::id owner = std::this_thread::get_id();
 };
-static void compatible(Runtime &a, Runtime &b) {
-    if (llama_vocab_n_tokens(a.vocab) != llama_vocab_n_tokens(b.vocab) ||
-        llama_vocab_type(a.vocab) != llama_vocab_type(b.vocab) ||
-        llama_vocab_bos(a.vocab) != llama_vocab_bos(b.vocab) ||
-        llama_vocab_eos(a.vocab) != llama_vocab_eos(b.vocab) ||
-        llama_vocab_get_add_bos(a.vocab) != llama_vocab_get_add_bos(b.vocab) ||
-        llama_vocab_get_add_eos(a.vocab) != llama_vocab_get_add_eos(b.vocab))
-        throw std::runtime_error("incompatible tokenizer configuration");
-    for (int i = 0; i < llama_vocab_n_tokens(a.vocab); ++i)
-        if (std::strcmp(llama_vocab_get_text(a.vocab, i), llama_vocab_get_text(b.vocab, i)) ||
-            llama_vocab_get_attr(a.vocab, i) != llama_vocab_get_attr(b.vocab, i) || a.eog(i) != b.eog(i))
-            throw std::runtime_error("incompatible vocabulary token " + std::to_string(i));
-    for (auto key : {"tokenizer.ggml.model", "tokenizer.ggml.pre"}) {
-        char x[512] = {}, y[512] = {};
-        llama_model_meta_val_str(a.model, key, x, sizeof(x));
-        llama_model_meta_val_str(b.model, key, y, sizeof(y));
-        if (std::strcmp(x, y))
-            throw std::runtime_error("incompatible tokenizer metadata");
-    }
-}
+struct RoundRecord {
+    uint64_t round;
+    size_t nodes, committed;
+    int accepted, pos, outcome_node;
+    Token bonus;
+    Hit hit;
+    double waiting, verify_ms;
+    std::vector<Token> choices;
+    Json confidence;
+};
 struct Ready {
     Tree tree;
     Hit hit = Hit::Miss;
@@ -567,14 +377,19 @@ static double overlap(const Json &events) {
 }
 int run(const Config &c) {
     const std::set<std::string> modes{"ar", "sd-chain", "sd-tree", "ssd", "haste"};
-    if (!modes.count(c.mode) || (c.device != "cpu" && c.device != "metal") || (c.draft_device != "cpu" && c.draft_device != "metal"))
+    parse_device(c.device);
+    parse_device(c.draft_device);
+    if (!modes.count(c.mode))
         throw std::runtime_error("invalid mode or device");
     if (c.tokens < 1 || c.tokens > c.context || c.context < 32 || c.context > 131072 || c.threads < 1 ||
         c.depth < 1 || c.depth > 32 || c.nodes < 1 || c.nodes > 128 || c.topk < 1 || c.topk > 16 ||
         c.beam < 1 || c.beam > 32 || c.fanout < 1 || c.fanout > 32)
         throw std::runtime_error("invalid budget");
-    if ((c.chain_kv != "linear" && c.chain_kv != "tree") || c.cpu_poll < -1 || c.cpu_poll > 100 || c.draft_threads < 0 || (c.cpu_kernels != "reference" && c.cpu_kernels != "optimized"))
+    if ((c.chain_kv != "linear" && c.chain_kv != "tree") || c.cpu_poll < -1 || c.cpu_poll > 100 ||
+        c.draft_threads < 0 || (c.cpu_kernels != "reference" && c.cpu_kernels != "optimized"))
         throw std::runtime_error("invalid CPU polling, draft threads or CPU kernels");
+    if (c.vulkan_kernels != "accurate" && c.vulkan_kernels != "optimized")
+        throw std::runtime_error("invalid Vulkan kernels: use accurate or optimized");
     if (c.draft_softmax != "scalar" && c.draft_softmax != "accelerate")
         throw std::runtime_error("invalid draft softmax");
 #ifndef __APPLE__
@@ -585,30 +400,50 @@ int run(const Config &c) {
     if (seqs > 256 || c.fanout * c.beam > 512)
         throw std::runtime_error("forest exceeds sequence/batch limit");
     Json report = {{"mode", c.mode},
-                   {"target_device", c.device}, {"draft_device", c.draft_device},
+                   {"target_device", c.device},
+                   {"draft_device", c.draft_device},
                    {"llama_revision", HASTE_LLAMA_REV},
                    {"target", identity(c.target)}};
     bool ar = c.mode == "ar";
     if (!ar)
         report["draft"] = identity(c.draft);
-    report["config"] = {
-        {"threads", c.threads},    {"context", c.context},
-        {"tokens", c.tokens},      {"depth", c.depth},
-        {"top_k", c.topk},         {"beam", c.beam},
-        {"nodes", c.nodes},        {"fanout", c.fanout},
-        {"sampling", "greedy"},    {"kv_type", "f16"},
-        {"draft_softmax", c.draft_softmax}, {"chain_kv", c.chain_kv}, {"cpu_poll", c.cpu_poll}, {"flash_attention", true}, {"draft_threads", c.draft_threads ? c.draft_threads : c.threads},
-        {"draft_cpu_kernels", c.draft_device == "cpu" ? c.cpu_kernels : "default"},
-        {"cpu_kernels", c.device == "cpu" ? c.cpu_kernels : "default"}};
-    llama_backend_init();
-    Runtime target(c.target, c.device, c, c.nodes + 2, c.context + c.nodes + 512);
+    report["config"] = {{"threads", c.threads},
+                        {"context", c.context},
+                        {"tokens", c.tokens},
+                        {"depth", c.depth},
+                        {"top_k", c.topk},
+                        {"beam", c.beam},
+                        {"nodes", c.nodes},
+                        {"fanout", c.fanout},
+                        {"vulkan_kernels", c.vulkan_kernels},
+                        {"diagnostics", c.diagnostics},
+                        {"stream_output", c.stream_output},
+                        {"sampling", "greedy"},
+                        {"kv_type", "f16"},
+                        {"draft_softmax", c.draft_softmax},
+                        {"chain_kv", c.chain_kv},
+                        {"cpu_poll", c.cpu_poll},
+                        {"flash_attention", true},
+                        {"draft_threads", c.draft_threads ? c.draft_threads : c.threads},
+                        {"draft_cpu_kernels", c.draft_device == "cpu" ? c.cpu_kernels : "default"},
+                        {"cpu_kernels", c.device == "cpu" ? c.cpu_kernels : "default"}};
+    initialize_backends(c);
+    auto target_owner = make_runtime(c.target, c.device, c, c.nodes + 2, c.context + c.nodes + 512);
+    Runtime &target = *target_owner;
     std::unique_ptr<Runtime> draft;
     if (!ar) {
         auto draft_config = c;
-        if (c.draft_threads) draft_config.threads = c.draft_threads;
-        draft = std::make_unique<Runtime>(c.draft, c.draft_device, draft_config, seqs, c.context + seqs + 512);
-        compatible(target, *draft);
+        if (c.draft_threads)
+            draft_config.threads = c.draft_threads;
+        draft = make_runtime(c.draft, c.draft_device, draft_config, seqs, c.context + seqs + 512);
+        target.check_compatible(*draft);
     }
+    report["target_backend"] = {
+        {"registry", target.backend}, {"device", target.device_name}, {"description", target.description}};
+    if (draft)
+        report["draft_backend"] = {{"registry", draft->backend},
+                                   {"device", draft->device_name},
+                                   {"description", draft->description}};
     auto prompt = target.tokenize(c.prompt);
     if (int(prompt.size()) + c.tokens + c.depth + 1 > c.context)
         throw std::runtime_error("prompt and output exceed context budget");
@@ -621,14 +456,16 @@ int run(const Config &c) {
         draft->decode({{prompt[0], 0, {0}}});
         draft->clear();
     }
-    Trace trace;
+    Trace trace(c.tokens);
+    std::vector<RoundRecord> round_records;
+    round_records.reserve(c.tokens);
     double begin = now(), pstart = now();
     target.prefill(prompt);
     double prefill = now() - pstart;
     Token seed = target.argmax(-1);
     std::vector<Token> output{seed};
     double first = now() - begin, decode_start = now();
-    if (!target.eog(seed))
+    if (c.stream_output && !target.eog(seed))
         std::cout << target.piece(seed) << std::flush;
     report["rounds"] = Json::array();
     int pos = int(prompt.size());
@@ -676,9 +513,11 @@ int run(const Config &c) {
             Json confidence = Json::array();
             for (size_t i = 0; i < rows.size(); ++i) {
                 choices.push_back(target.argmax(int(i)));
-                auto logits = llama_get_logits_ith(target.ctx, int(i));
+                if (!c.diagnostics)
+                    continue;
+                auto logits = target.logits(int(i));
                 int best = choices.back(), second = best == 0 ? 1 : 0;
-                for (int j = 0; j < llama_vocab_n_tokens(target.vocab); ++j)
+                for (int j = 0; j < int(logits.size()); ++j)
                     if (j != best && logits[j] > logits[second])
                         second = j;
                 confidence.push_back({{"token", best},
@@ -731,27 +570,16 @@ int run(const Config &c) {
                           [&](Token x) { return target.eog(x); });
             for (Token x : v.tokens) {
                 output.push_back(x);
-                if (!target.eog(x))
+                if (c.stream_output && !target.eog(x))
                     std::cout << target.piece(x) << std::flush;
             }
             double recovery = now();
             if (!v.stop)
                 rollback(target, v, pos, linear);
             trace.add("target_recovery", recovery, round);
-            report["rounds"].push_back({{"round", round},
-                                        {"tree_nodes", t.nodes.size()},
-                                        {"accepted", v.accepted},
-                                        {"committed", v.tokens.size()},
-                                        {"hit", hit == Hit::Full      ? "full"
-                                                : hit == Hit::Partial ? "partial"
-                                                                      : "miss"},
-                                        {"wait_ms", waiting},
-                                        {"verify_ms", verify_ms},
-                                        {"kv_position_before", pos},
-                                        {"outcome_node", v.key.node},
-                                        {"bonus", v.key.bonus},
-                                        {"target_choices", choices},
-                                        {"target_confidence", confidence}});
+            round_records.push_back({round, t.nodes.size(), v.tokens.size(), v.accepted, pos, v.key.node,
+                                     v.key.bonus, hit, waiting, verify_ms, std::move(choices),
+                                     std::move(confidence)});
             if (spec)
                 spec->outcomes.put(v);
             if (v.stop)
@@ -765,7 +593,33 @@ int run(const Config &c) {
         stop_worker();
         throw;
     }
-    double elapsed = now() - decode_start;
+    const double finished = now();
+    double elapsed = finished - decode_start;
+    // Formatting, token-to-text conversion and buffered output are outside timing.
+    for (auto &r : round_records) {
+        Json record = {{"round", r.round},
+                       {"tree_nodes", r.nodes},
+                       {"accepted", r.accepted},
+                       {"committed", r.committed},
+                       {"hit", r.hit == Hit::Full      ? "full"
+                               : r.hit == Hit::Partial ? "partial"
+                                                       : "miss"},
+                       {"wait_ms", r.waiting},
+                       {"verify_ms", r.verify_ms},
+                       {"kv_position_before", r.pos},
+                       {"outcome_node", r.outcome_node},
+                       {"bonus", r.bonus},
+                       {"target_choices", std::move(r.choices)}};
+        if (c.diagnostics)
+            record["target_confidence"] = std::move(r.confidence);
+        report["rounds"].push_back(std::move(record));
+    }
+    if (!c.stream_output) {
+        for (Token x : output)
+            if (!target.eog(x))
+                std::cout << target.piece(x);
+        std::cout << std::flush;
+    }
     report["prompt_tokens"] = prompt;
     report["output_tokens"] = output;
     report["prefill_ms"] = prefill;
@@ -773,17 +627,17 @@ int run(const Config &c) {
     report["decode_ms"] = elapsed;
     report["decode_tokens"] = output.size() - 1;
     report["decode_tokens_per_second"] = elapsed > 0 ? (output.size() - 1) * 1000.0 / elapsed : 0;
-    report["generation_ms"] = now() - begin;
-    report["events"] = trace.events;
-    report["overlap_ms"] = overlap(trace.events);
+    report["generation_ms"] = finished - begin;
+    report["events"] = trace.serialize();
+    report["overlap_ms"] = overlap(report["events"]);
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
     report["peak_rss_bytes"] = usage.ru_maxrss;
 #ifndef __APPLE__
     report["peak_rss_bytes"] = uint64_t(usage.ru_maxrss) * 1024;
 #endif
-    report["model_tensor_bytes"] = {{"target", llama_model_size(target.model)},
-                                    {"draft", draft ? llama_model_size(draft->model) : 0}};
+    report["model_tensor_bytes"] = {{"target", target.tensor_bytes()},
+                                    {"draft", draft ? draft->tensor_bytes() : 0}};
     int full = 0, partial = 0, miss = 0, accepted = 0;
     for (auto &r : report["rounds"]) {
         accepted += r["accepted"].get<int>();
@@ -806,14 +660,15 @@ int run(const Config &c) {
                        {"hit_rate", async && trials ? double(full + partial) / trials : 0}};
     report["accepted_tokens"] = accepted;
     Json sums = Json::object();
-    for (auto &e : trace.events) {
+    for (auto &e : report["events"]) {
         std::string name = e["name"];
         sums[name] = sums.value(name, 0.0) + e["end_ms"].get<double>() - e["start_ms"].get<double>();
     }
     report["event_totals_ms"] = sums;
     report["draft_top_ms"] = draft ? draft->top_ms : 0;
     report["timing_note"] = "Decode excludes the first target token and includes initial drafting and final "
-                            "worker drain. Self-check timings are diagnostic only. Host forward intervals "
+                            "worker drain. Buffered output and report serialization are excluded. Self-check "
+                            "timings are diagnostic only. Host forward intervals "
                             "include backend synchronization; overlap is not a GPU hardware counter.";
     if (!c.json.empty()) {
         std::ofstream f(c.json);

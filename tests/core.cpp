@@ -1,4 +1,5 @@
 #include "haste/core.hpp"
+#include "haste/device.hpp"
 #include <iostream>
 #include <thread>
 using namespace haste;
@@ -7,6 +8,18 @@ static void check(bool x) {
         throw std::runtime_error("test failure");
 }
 int main() {
+    check(parse_device("cpu").registry == "CPU");
+    check(parse_device("metal").registry == "MTL");
+    check(parse_device("vulkan:2").registry == "Vulkan" && parse_device("vulkan:2").index == 2);
+    for (const auto *invalid : {"cuda", "cpu:0", "vulkan:", "vulkan:-1", "hip", "hip:0", "metal:0:1"}) {
+        bool rejected = false;
+        try {
+            parse_device(invalid);
+        } catch (const std::exception &) {
+            rejected = true;
+        }
+        check(rejected);
+    }
     Tree t;
     t.nodes = {{10, -1, 1, 1, .6, {{30, .8}, {31, .2}}},
                {20, -1, 1, 2, .4, {{40, .9}}},
