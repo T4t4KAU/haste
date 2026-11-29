@@ -246,3 +246,333 @@ Runner: `scripts/benchmark_domains.py`; benchmark definition:
 `results/gsm8k-probe/`. Source URLs and content hashes are in `data/source.json`.
 Official sources: https://github.com/openai/grade-school-math and
 https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json .
+
+## Offline joint K/F/placement probe (AMD, 2026-11-29)
+
+Runner: `scripts/probe_adaptive.py`. The inference binary and scheduling logic
+are unchanged from `a352544`. This is an empirical offline reward/cost predictor,
+not an implementation of AdaSpec's per-token confidence estimator or an online
+adaptive policy. Raw artifacts are in `results/adaptive-kfp-v2/` (ignored).
+The directory preserves the executed runner snapshot and manifest SHA256.
+
+The predeclared candidate set is K={2,4}, F={1,3}, CPU Target/Vulkan Draft and
+Vulkan Target/CPU Draft, plus AR on both Target backends. GPU Target uses
+accurate Vulkan kernels with four host threads and optimized eight-thread CPU
+Draft. CPU Target uses reference kernels with eight threads and four Vulkan
+Draft host threads. Both use tree KV, nodes=16, cpu-poll=-1. These are explicit
+configurations, not an isolated comparison of CPU/GPU hardware capability.
+
+Four separate raw Python completion tasks calibrate at 96 output tokens. The
+last two include a shared helper-code prefix. A 48-token K=2/F=1 GPU-Target
+pilot supplies log prompt length, conditional acceptance, and cache hit rate.
+Fixed Gaussian weights (feature scales 2, 0.25, 0.25) interpolate observed
+tokens/round and decode wall time/round separately; their ratio predicts speed.
+These measurements include startup, waiting, partial drafts, and worker drain;
+they do not isolate steady-state execution. Acceptance accounting excludes
+uncompared positions after a token cap or EOS. No feature weights were tuned
+against evaluation results.
+
+Calibration results, single measurements (tok/s):
+
+| Task | GPU AR | GPU Target K=2/F=1 | GPU Target K=4/F=1 |
+|---|---:|---:|---:|
+| Deduplicate preserving order | 26.184 | 49.036 | 58.541 |
+| Greatest common divisor | 26.117 | 31.837 | 29.097 |
+| Group records by key | 25.979 | 39.366 | 40.635 |
+| Merge intervals | 26.042 | 38.585 | 41.543 |
+
+The model must exclude any candidate failing same-backend AR on a calibration
+task; a predicted gain below 3% over GPU AR triggers AR fallback. The best single
+configuration on calibration tasks, using mean log speedup, is GPU Target
+K=4/F=1. Leave-one-task-out selection misses the optimal K on the first two
+calibration cases (83.8% and 91.4% of each measured best throughput), so four
+profiles are not evidence of reliable generalization.
+
+Evaluation holds the three primary code tasks out of this fit, but they were
+used in earlier performance studies and are not a previously unseen code suite.
+The two math cases are IDs 47 and 54 from the previously recorded GSM8K sample;
+they also remain outside calibration. Each evaluation decision is persisted
+before that task's 10-action grid runs. Code grid runs use 128 output tokens,
+math grid runs a 128-token performance slice. Frozen choices receive three
+interleaved repeats on each primary code task versus the original fixed
+K=2/F=1 SSD and GPU AR. Math confirmation uses complete answers with a 512-token
+cap, one triplet per question. The grid best is a noisy single-repeat reference,
+not a global optimum or an online oracle. Math grid truncation is not a scored
+accuracy result.
+
+Completed 134 runs: two warmups, nine pilots, 90 grid runs, and 33 confirmation
+runs. No execution errors. All 72 speculative grid outputs matched their own
+Target-backend AR; all nine pilot prefixes matched GPU AR. All 11 confirmation
+triplets had identical output tokens. All three modes answered both full math
+questions correctly, producing 182 and 156 tokens with no 512-token cap hits.
+This two-question diagnostic is not a GSM8K accuracy estimate.
+
+All five predictions selected GPU Target/CPU Draft K=4/F=1, identical to the
+calibration-selected static configuration. This matched the grid best on the
+three code tasks, but the two math tasks preferred K=2/F=1; chosen throughput
+was respectively 97.3% and 95.7% of their measured grid best. Consequently this
+experiment shows configuration improvements, **not an advantage over the
+calibration-selected fixed policy**. Average absolute relative error in predicted
+throughput on the five chosen actions was 15.0%.
+
+Confirmation pooled decode throughput (total tokens / total decode time):
+
+| Workload | GPU AR | Fixed SSD K=2/F=1 | Predicted configuration K=4/F=1 | Predicted / fixed |
+|---|---:|---:|---:|---:|
+| Code: 3 tasks x 3 repeats | 26.128 | 44.713 | 49.010 | 1.096x |
+| GSM8K: 2 full answers x 1 repeat | 26.001 | 36.066 | 34.472 | 0.956x |
+
+These rates exclude the separate pilot. Predictor computation itself took
+0.038–0.047 ms (median 0.044 ms), but evaluation pilots consumed 1.016–2.081 s
+of generation time each. Charging a fresh pilot per request gives code generation
+time 33.819 s versus fixed SSD's 26.266 s over nine requests: **28.8% slower**.
+Math is 14.552 s versus 10.182 s: **42.9% slower**. Generation time includes
+prefill and worker drain, but excludes model loading/hash and deferred output.
+Charging both process wall times yields speed ratios 0.563x and 0.570x versus
+fixed SSD; the harness does not reuse loaded models, pilot output, or KV state.
+These are costs of this offline probing workflow, not measurements of a future
+controller that reuses the ongoing request's tokens and state.
+
+Useful diagnostic observations, not additional held-out tuning:
+
+- For GPU Target, F=3 was slower than F=1 at both K values on all nine grid tasks
+  (F=3/F=1 throughput ratios 0.579–0.961). A higher result-cache hit rate can
+  coincide with shorter partially prepared drafts and worse throughput.
+- Increasing math K from 2 to 4 raised waiting per output token from 7.09 to
+  8.70 ms and from 8.56 to 11.64 ms in the 128-token grid slices. Aggregate
+  acceptance/hit features did not predict this tradeoff well enough.
+- No tested CPU-Target configuration exceeded GPU AR on any task; the largest
+  CPU-best/GPU-AR ratio was 0.759. Placement adaptation has no demonstrated
+  advantage in this limited regime. This does not cover CPU optimized Target,
+  other model pairs, substantial memory pressure, or different device loads.
+- Twenty of the 45 CPU-Target grid outputs differed from GPU AR, despite every
+  one matching CPU AR. Cross-backend migration cannot currently promise the
+  same greedy output as the GPU baseline.
+
+The next useful implementation would reuse live per-round statistics and KV,
+estimate acceptance by depth and outcome-dependent recovery costs, and handle
+prediction uncertainty. A fresh 48-token process per request is not competitive
+with the existing fixed SSD. Broader calibration and genuinely unseen code tasks
+are still needed before an online-controller claim. The host retained other
+workloads (load around 8 before the probe and 12 during it, powersave governor); measurements were interleaved,
+not made on an isolated machine.
+
+Eight Python tests cover data isolation, correctness gating, state-dependent
+selection, AR fallback, numerical stability, token-cap accounting, incomplete
+grid handling, and pooled/charged metrics. The 134 raw reports, executed source
+hash, calibrated model, and frozen decisions were replay-verified. Postprocessing
+adds `confirmation_totals` to `summary.json`; the original experiment summary is
+preserved as `summary-executed.json`. All prediction and run functions remain
+AST-identical to `runner_snapshot.py`.
+
+## Factors and evolutionary tuning
+
+The best configuration is conditional on the model pair, backend/kernel policy,
+prompt and output-length distribution, and current machine state. The preceding
+experiments do not support a universal K or F. The following separates measured
+effects from plausible influences that still need controlled experiments.
+
+| Factor | Evidence or mechanism | Treatment in the search |
+|---|---|---|
+| Draft/Target agreement and rejection depth | K4 improved the primary code suite but lost to K2 on the two math slices and GCD calibration task. An average acceptance rate hides where a chain is rejected. | Tune each workload separately using actual committed tokens and elapsed decode time; keep per-round traces. |
+| K, F, and partial preparation | F3 increased cache-hit rate but lost to F1 in all 18 paired GPU comparisons in the preceding grid. Prepared mean chain length fell from 3.55 at K4/F1 to 1.45 at K4/F3, averaged across nine tasks. | Jointly search K/F; do not optimize hit rate as a surrogate for throughput. |
+| CPU worker count and execution policy | Earlier probes found eight-thread optimized CPU Draft useful; more threads and persistent polling did not consistently help. | Search 4/8/16 CPU threads; hold polling, KV layout, and kernel policy fixed. |
+| Target/Draft placement | All tested reference-CPU Target configurations lost to GPU AR. CPU and GPU AR can also produce different greedy tokens. | Explore both placements, require own-backend correctness and strict GPU AR equality; report exclusions. |
+| Context and request length | KV work grows with context; initial Draft work and worker drain are amortized over output length. Previous contexts below 140 tokens are not long-context evidence. | Fix actual prompts and caps per scenario; keep prefill, generation, and decode measurements separate. Retune new request distributions. |
+| Models, quantization, and numerical kernels | They change relative compute cost, agreement, and numerical consistency. Optimized Vulkan tree/path mismatch was observed earlier. | Freeze the Qwen pair and validated kernel policy for this run; retain raw hashes/configuration. New model pairs require new tuning. |
+| Shared memory/bandwidth, host load, frequency, and thermal state | CPU and iGPU share physical resources, so isolated kernel timings need not compose under overlap. The host retains unrelated workloads; causal effects of load/thermals have not been isolated. | Empirical end-to-end fitness, generation-local AR controls, randomized trials, repeated finalists, load/memory snapshots. No claim of isolation or thermal control. |
+
+[AdaSpec v2, Section 4](https://arxiv.org/html/2503.05096v2#S4) models efficiency
+as expected accepted tokens divided by decoding time, with sequential
+`T_sd = T_d + T_v` and forward-time coefficients conditioned on context/batch
+tokens and system configuration. We retain the useful-tokens/time objective,
+but use measured asynchronous SSD wall time for the denominator. Its
+speculative-length analysis does not establish unimodality for our joint
+K/F/placement/thread search: partial preparation and resource contention change
+the cost surface. The evolutionary search is an empirical optimizer, not a
+reproduction of AdaSpec's confidence estimator or theoretical guarantee.
+
+For a chain, the expected useful tokens per verification depend on depth-specific
+acceptance, roughly `1 + sum_i P(first i draft tokens are accepted)` away from
+EOS/token caps. However, asynchronous SSD may present a **shorter prepared chain**
+than configured K. Its wall time also includes waiting, verification, recovery,
+initial drafting, and final drain. Adding independent CPU and GPU kernel times
+would double-count overlap and miss contention. Accordingly the implementation
+uses measured total decode tokens / decode time as fitness, rather than assuming
+that acceptance, hit rate, or an overlap formula alone determines performance.
+
+The implemented evolutionary tuner uses uniform crossover, forced mutation,
+tournament parent selection, one random immigrant per offspring batch, elitist
+survival, and a deduplicated measurement cache. Candidate validity enforces the
+runtime's node and sequence constraints before execution. A generation has fresh
+GPU AR controls; all candidates are run sequentially in randomized prompt/config
+order. No benchmarking subprocesses run concurrently. Finalists and the original
+K2/F1 and K4/F1 anchors receive fresh randomized repeats before final selection.
+The one-standard-error penalty is a ranking heuristic with few repeats, not an
+inferential confidence interval. This study does not compare evolutionary search
+efficiency against equal-budget random or exhaustive search.
+
+This changes the research question from predicting an unseen task's best action
+to **offline tuning on the supplied workload**. In particular, math questions
+used by this search are no longer held out, although their gold answers never
+enter fitness. No fresh pilot is required for a future request using the saved
+configuration; search cost must instead be amortized over repeated requests.
+The controller is not installed in the C++ runtime and no live placement
+migration is implemented.
+
+### AMD evolutionary search measurements
+
+Artifacts: `results/evolution-kfp-v1/`. The search uses the same Qwen3-8B Q8_0
+Target and Qwen3-0.6B Q8_0 Draft on the Ryzen AI MAX+395 / Radeon 8060S system,
+with the existing Vulkan binary unchanged. Each scenario has 12 unique SSD
+candidates from a 144-combination space, population six, two offspring batches
+of three, two search finalists, and three confirmation repeats. Seed: 20261201.
+All accuracy/CPU-kernel settings are explicit in the manifest. Unlike the prior
+predictor experiment, the supplied code and math prompts are both tuning data.
+
+Code search took 560.37 s. Its best seed, K4/F1/eight-thread CPU Draft, remained
+best through both generations of offspring. No evolved child beat that seed in
+this budget. K4/F1 and K6/F1 were frozen as the search finalists. Three fresh,
+randomized confirmation blocks on all three primary code prompts also included
+GPU AR and the original K2/F1 SSD. Pooled decode rates:
+
+| Code configuration | Decode tokens/s | Relative to GPU AR |
+|---|---:|---:|
+| GPU Target AR | 26.140 | 1.000x |
+| GPU Target, CPU Draft, K2/F1, eight CPU threads | 45.271 | 1.732x |
+| GPU Target, CPU Draft, K4/F1, eight CPU threads | 50.388 | 1.928x |
+| GPU Target, CPU Draft, K6/F1, eight CPU threads | 50.180 | 1.920x |
+
+All 36 code confirmation runs passed exact GPU AR equality. The ranker selects
+K4/F1, an 11.3% throughput gain over K2/F1. K4 and K6 differ by only 0.4%, less
+than their observed repeat variation; this is not evidence of a unique optimum.
+K4 is also the prior experiment's calibrated static choice, so this does not
+demonstrate an improvement over that stronger static policy.
+
+A matched comparison within the single-pass seed population helps explain why
+hit rate is an inadequate objective (means below are arithmetic means over the
+three code runs, not pooled hit probabilities):
+
+| Seed (GPU Target) | Pooled tokens/s | Mean cache hit rate | Mean prepared chain length | Wait ms / decode token | Verify ms / decode token |
+|---|---:|---:|---:|---:|---:|
+| K4/F1, CPU Draft threads=8 | 50.492 | 0.778 | 3.333 | 4.495 | 15.104 |
+| K4/F2, CPU Draft threads=8 | 35.730 | 0.965 | 1.278 | 5.818 | 21.907 |
+| K4/F1, CPU Draft threads=4 | 40.150 | 0.867 | 2.103 | 5.814 | 18.839 |
+| K6/F1, CPU Draft threads=8 | 47.326 | 0.752 | 4.696 | 5.221 | 15.698 |
+
+At K4, increasing F raises hit rate but lowers useful prepared depth, while both
+waiting and verification cost per committed token rise. Reducing CPU threads
+also changes actual prepared depth and overlap, not just isolated CPU latency.
+These are conditional observations from one seed pass; they are not a factorial
+causal model of all 144 combinations. K6's later confirmation improvement further
+illustrates why one-shot search fitness should not be reported as final speed.
+
+Code confirmation subprocesses consumed a further 356.40 s. The combined
+916.76 s tuning cost (excluding warmup) divided by measured mean generation-time
+savings over K2/F1 gives an illustrative break-even of 3,233 same-mix requests.
+There is no per-request pilot in deployment of the saved configuration, but
+this offline cost is real. The estimate assumes future requests have the same
+performance distribution and does not establish an online-controller speedup.
+
+Math search took 456.25 s plus 221.33 s of confirmation. K4/F1 was again the
+highest-scoring seed; none of the six offspring improved it. Its two finalists,
+K2/F1 and K4/F1, were repeated on both full answers three times alongside GPU AR:
+
+| Math configuration | Pooled decode tokens/s | Mean log speedup minus one SE |
+|---|---:|---:|
+| GPU Target AR | 25.992 | 0.000000 |
+| GPU Target, CPU Draft, K2/F1, eight CPU threads | 35.565 | 0.308752 |
+| GPU Target, CPU Draft, K4/F1, eight CPU threads | 35.466 | 0.309973 |
+
+**The penalized ranker selects K4, but K2 has the highest mean throughput.**
+K4 is 0.28% slower in pooled throughput and 0.17% slower in measured generation
+time than K2; its lower measured block-to-block variation changes the penalized
+ordering. There is no demonstrated mean performance improvement on math, and
+the break-even estimate is null because measured generation-time savings are
+nonpositive. Three repeat blocks do not establish population variance or a
+significant difference. All configurations produced the same 182/156-token
+answers; neither question hit the 512-token cap, and both were correct on all
+repeats. This is two distinct math questions, not a GSM8K accuracy estimate.
+
+Post-hoc per-prompt ranking within the **already confirmed shortlist** shows why
+even a domain-wide choice can hide useful differences:
+
+| Prompt | Highest penalized-score candidate | Its pooled tokens/s | Compared alternative tokens/s |
+|---|---|---:|---:|
+| binary_search | K6/F1, threads=8 | 47.763 | K4: 46.168 |
+| merge_sort | K6/F1, threads=8 | 62.243 | K4: 56.744 |
+| balanced_parentheses | K4/F1, threads=8 | 49.370 | K6: 43.895 |
+| GSM8K 47 | K4/F1, threads=8 | 37.210 | K2: 36.463 |
+| GSM8K 54 | K2/F1, threads=8 | 34.572 | K4: 33.626 |
+
+All these configurations place Target on Vulkan and Draft on CPU. This table
+does not test a per-request selector: it uses the same confirmation measurements
+to identify per-prompt winners after the fact. It is neither a global optimum
+over 144 combinations nor an evaluated adaptive policy. The K6 gains on two
+code tasks and its loss on the third nearly cancel in the aggregate benchmark.
+
+The full experiment completed 136 processes: two warmups, 15 generation-local
+GPU AR controls, five CPU AR references, 60 search measurements, and 54
+confirmation measurements. No execution errors or same-backend SSD token
+mismatches occurred. Eight CPU search outputs differed from GPU AR and were
+excluded by the stricter generation contract; all final SSD outputs matched
+GPU AR. Before-run host load averages ranged from 6.94 to 15.22 and available
+memory from 20.83 to 21.40 GiB. The host was not isolated, and this study does
+not identify load, frequency, or thermal effects causally.
+
+Sixteen Python tests passed locally and on AMD. New tests cover sequence-budget
+constraints, thread-role mapping, search deduplication/exhaustion, seeded
+reproducibility, pooled scoring, incorrect/missing-case rejection, noisy-winner
+penalization, AR fallback, and a complete simulated two-scenario search. All
+136 raw metric/token records, source hashes, random search trajectories,
+lineage, survivors, frozen shortlists, and final rankings were replay-verified.
+At the time of that run, runner/dependency sources matched the executed snapshots
+exactly; those snapshots remain the provenance of these measurements. The
+derived per-prompt results and environment ranges are in `analysis.json`;
+`summary.json` and the two `*-best.json` files retain the actual frozen-run
+results. This is a working offline tuner, with no demonstrated evolutionary
+advantage over the strong initial seeds in the present small budget.
+
+### Portable search extraction
+
+The evolutionary state machine now lives in the independently installable
+`python/haste_tuning` package. `scripts/ssd_tuning.py` holds the CPU/Vulkan search
+space and option mapping; `scripts/evolve_ssd.py` retains the measurement,
+correctness, scoring and confirmation protocol. This is an algorithm extraction,
+not another performance experiment or a claim of support for a new accelerator.
+
+Twenty-five Python tests pass both locally and on AMD, including a non-SSD candidate type with
+different gene names, resource constraints and a singleton axis; partial final
+batches, rejected trials, deduplication, deterministic tie-breaking, idempotent
+`ask`, atomic `tell`, and exact budget exhaustion. A frozen trajectory generated
+from the pre-extraction runner checks candidates, lineage, survivors, ranking
+and random-stream continuity over five generations. Existing fitness and
+simulated end-to-end tests remain in place.
+
+The saved AMD experiment was replayed through the new `tune` orchestration with
+its original measurements: all 136 raw metric/token records and executed-source
+hashes were checked, and all 134 non-warmup calls occurred in the same order.
+Search candidates, lineage, fitness, survivors, frozen shortlists, confirmation
+scores and best CLI options match exactly for both code and GSM8K. Replay does
+not reproduce wall-clock tuning costs; the original artifacts were left intact.
+Future manifests include the adapter, core module, package exports and build
+metadata so they capture the extracted implementation completely.
+
+The package was built as a wheel and installed without runtime dependencies into
+a separate virtual environment. Its synthetic example ran from `/tmp` in Python
+isolated mode, confirming it does not depend on the checkout's scripts or working
+directory. The same example and artifact replay also passed on AMD. No new model
+timing experiment was needed for this extraction.
+
+### Pre-commit review fixes
+
+Review added fail-closed handling for malformed/nonfinite measurement reports,
+invalid pooled metrics, missing or duplicate AR controls, and unvalidated
+confirmation controls. Failed reports remain serializable in `runs.json`.
+An all-rejected generation reports no eligible best candidate. The pilot runner
+now includes every observed confirmation repeat instead of hard-coding three,
+suppresses speedups for token-mismatched confirmations, and stops on a failed or
+incorrect required baseline. Existing manifests are also protected from reuse.
+Six regression tests extend the suite to 31 tests. The original 136 measured
+reports pass the strengthened extractor with identical metrics, and the saved
+evolutionary trajectory and confirmation ranking still replay exactly.

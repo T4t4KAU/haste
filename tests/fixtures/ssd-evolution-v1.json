@@ -1,0 +1,232 @@
+{
+  "description": "Generated from pre-extraction runner using synthetic scores, not hardware timings.",
+  "source_sha256": "320d4faa457b542d5e390aa1256885b286d7e99e0347bfef4172ac870adc6c08",
+  "seed": 20261201,
+  "population": 6,
+  "budget": 18,
+  "offspring": 3,
+  "batches": [
+    {
+      "evaluated": [
+        "vulkan-k2-f1-t8",
+        "vulkan-k4-f1-t8",
+        "cpu-k2-f1-t8",
+        "vulkan-k6-f1-t8",
+        "vulkan-k4-f2-t8",
+        "vulkan-k4-f1-t4"
+      ],
+      "scores": {
+        "vulkan-k2-f1-t8": -2.0,
+        "vulkan-k4-f1-t8": 0.0,
+        "cpu-k2-f1-t8": null,
+        "vulkan-k6-f1-t8": -2.0,
+        "vulkan-k4-f2-t8": -0.1,
+        "vulkan-k4-f1-t4": -0.04
+      },
+      "lineage": {
+        "vulkan-k2-f1-t8": {
+          "kind": "seed",
+          "parents": []
+        },
+        "vulkan-k4-f1-t8": {
+          "kind": "seed",
+          "parents": []
+        },
+        "cpu-k2-f1-t8": {
+          "kind": "seed",
+          "parents": []
+        },
+        "vulkan-k6-f1-t8": {
+          "kind": "seed",
+          "parents": []
+        },
+        "vulkan-k4-f2-t8": {
+          "kind": "seed",
+          "parents": []
+        },
+        "vulkan-k4-f1-t4": {
+          "kind": "seed",
+          "parents": []
+        }
+      },
+      "survivors": [
+        "vulkan-k4-f1-t8",
+        "vulkan-k4-f1-t4",
+        "vulkan-k4-f2-t8",
+        "vulkan-k2-f1-t8",
+        "vulkan-k6-f1-t8",
+        "cpu-k2-f1-t8"
+      ]
+    },
+    {
+      "evaluated": [
+        "cpu-k4-f1-t4",
+        "vulkan-k4-f2-t16",
+        "vulkan-k3-f4-t4"
+      ],
+      "scores": {
+        "cpu-k4-f1-t4": null,
+        "vulkan-k4-f2-t16": -0.18,
+        "vulkan-k3-f4-t4": null
+      },
+      "lineage": {
+        "cpu-k4-f1-t4": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k6-f1-t8"
+          ]
+        },
+        "vulkan-k4-f2-t16": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k4-f2-t8"
+          ]
+        },
+        "vulkan-k3-f4-t4": {
+          "kind": "random_immigrant",
+          "parents": []
+        }
+      },
+      "survivors": [
+        "vulkan-k4-f1-t8",
+        "vulkan-k4-f1-t4",
+        "vulkan-k4-f2-t8",
+        "vulkan-k4-f2-t16",
+        "vulkan-k2-f1-t8",
+        "vulkan-k6-f1-t8"
+      ]
+    },
+    {
+      "evaluated": [
+        "vulkan-k4-f1-t16",
+        "vulkan-k3-f3-t8",
+        "cpu-k3-f2-t16"
+      ],
+      "scores": {
+        "vulkan-k4-f1-t16": -0.08,
+        "vulkan-k3-f3-t8": null,
+        "cpu-k3-f2-t16": null
+      },
+      "lineage": {
+        "vulkan-k4-f1-t16": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k4-f1-t8"
+          ]
+        },
+        "vulkan-k3-f3-t8": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k4-f1-t8"
+          ]
+        },
+        "cpu-k3-f2-t16": {
+          "kind": "random_immigrant",
+          "parents": []
+        }
+      },
+      "survivors": [
+        "vulkan-k4-f1-t8",
+        "vulkan-k4-f1-t4",
+        "vulkan-k4-f1-t16",
+        "vulkan-k4-f2-t8",
+        "vulkan-k4-f2-t16",
+        "vulkan-k2-f1-t8"
+      ]
+    },
+    {
+      "evaluated": [
+        "cpu-k2-f1-t4",
+        "cpu-k4-f3-t16",
+        "cpu-k4-f2-t8"
+      ],
+      "scores": {
+        "cpu-k2-f1-t4": null,
+        "cpu-k4-f3-t16": null,
+        "cpu-k4-f2-t8": null
+      },
+      "lineage": {
+        "cpu-k2-f1-t4": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k4-f1-t4"
+          ]
+        },
+        "cpu-k4-f3-t16": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t16",
+            "vulkan-k4-f1-t4"
+          ]
+        },
+        "cpu-k4-f2-t8": {
+          "kind": "random_immigrant",
+          "parents": []
+        }
+      },
+      "survivors": [
+        "vulkan-k4-f1-t8",
+        "vulkan-k4-f1-t4",
+        "vulkan-k4-f1-t16",
+        "vulkan-k4-f2-t8",
+        "vulkan-k4-f2-t16",
+        "vulkan-k2-f1-t8"
+      ]
+    },
+    {
+      "evaluated": [
+        "cpu-k3-f3-t4",
+        "cpu-k1-f4-t16",
+        "cpu-k6-f1-t4"
+      ],
+      "scores": {
+        "cpu-k3-f3-t4": null,
+        "cpu-k1-f4-t16": null,
+        "cpu-k6-f1-t4": null
+      },
+      "lineage": {
+        "cpu-k3-f3-t4": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t8",
+            "vulkan-k4-f1-t4"
+          ]
+        },
+        "cpu-k1-f4-t16": {
+          "kind": "crossover_mutation",
+          "parents": [
+            "vulkan-k4-f1-t4",
+            "vulkan-k4-f1-t4"
+          ]
+        },
+        "cpu-k6-f1-t4": {
+          "kind": "random_immigrant",
+          "parents": []
+        }
+      },
+      "survivors": [
+        "vulkan-k4-f1-t8",
+        "vulkan-k4-f1-t4",
+        "vulkan-k4-f1-t16",
+        "vulkan-k4-f2-t8",
+        "vulkan-k4-f2-t16",
+        "vulkan-k2-f1-t8"
+      ]
+    }
+  ],
+  "ranked": [
+    "vulkan-k4-f1-t8",
+    "vulkan-k4-f1-t4",
+    "vulkan-k4-f1-t16",
+    "vulkan-k4-f2-t8",
+    "vulkan-k4-f2-t16",
+    "vulkan-k2-f1-t8",
+    "vulkan-k6-f1-t8"
+  ],
+  "next_rng_draw": 0.5946743297858138
+}

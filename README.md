@@ -211,7 +211,191 @@ output tokens, SSD K=2/F=1 reached 18.93 tokens/s versus Metal AR at 15.63 token
 This is a workload-specific result, not a universal speedup or optimal setting.
 See [VALIDATION.md](VALIDATION.md) for numerical caveats and historical results.
 
+### Offline K/F/placement prediction experiment
+
+`scripts/probe_adaptive.py` tests whether a small calibrated reward/cost model
+can choose a useful configuration before measuring it on an evaluation task.
+This is an experiment inspired by [AdaSpec](https://arxiv.org/abs/2503.05096),
+not a reproduction of its estimator or an online scheduling implementation.
+The current runtime and the primary benchmark definition remain unchanged.
+
+```sh
+python3 scripts/probe_adaptive.py --binary build-amd/haste-cli \
+  --target /path/to/target.gguf --draft /path/to/draft.gguf \
+  --math-sample /path/to/prepared-math.json \
+  --output results/adaptive-probe
+python3 -m unittest discover -s tests -p 'test_adaptive_probe.py'
+```
+
+The grid contains K={2,4}, F={1,3}, both CPU/Vulkan placements, and both AR
+backends. Four separate code tasks calibrate the model at 96 output tokens.
+A common 48-token K=2/F=1 GPU-Target pilot supplies prompt length, conditional
+acceptance, and cache hit rate. Fixed Gaussian distance weights interpolate
+measured tokens/round and wall time/round separately, then rank their ratio.
+The model includes asynchronous waiting and partial preparation empirically;
+it does not assume that independently measured CPU/GPU times overlap perfectly.
+It has no fitted per-token confidence model or dynamic load feature yet.
+
+Every candidate must match same-backend AR on all calibration tasks. CPU Target
+uses reference kernels and eight CPU threads; Vulkan Target uses accurate kernels
+and an optimized eight-thread CPU Draft. Vulkan host work uses four threads.
+Consequently this compares these explicit execution configurations, not hardware
+in isolation. Predictions fall back to GPU AR below a 3% estimated gain.
+
+Predictions are saved before any evaluation grid runs. Evaluation uses the three
+primary code prompts and the first two entries of the supplied math sample;
+math answers never enter prediction. The grid is one measurement per action,
+so its observed best action is only a noisy reference. Frozen predictions then
+receive three interleaved code repeats against fixed K=2/F=1 SSD and GPU AR;
+math confirmation uses a 512-token cap once per task. The report also compares
+the single best configuration selected on calibration tasks.
+
+The runner starts independent processes and discards pilot KV/output. Its report
+therefore charges duplicate pilot generation and process wall time separately
+from gross configuration throughput. It does not demonstrate an online speedup,
+KV reuse, model migration, or global optimality. Use a fresh output directory;
+the manifest, model, frozen decisions, raw reports, and summary are retained.
+
 Research runners and raw logs live in ignored `work/` and `results/` directories.
 They may contain interrupted runs and historical machine metadata; they are not
-portable production entry points. Automatic calibration, online K/F adaptation,
+portable production entry points. Runtime calibration, online K/F adaptation,
 random sampling, multi-request batching, and HTTP serving remain future work.
+
+### Budgeted evolutionary configuration search
+
+`scripts/evolve_ssd.py` tunes separate workload scenarios with measured fitness.
+It searches K={1,2,3,4,6,8}, F={1,2,3,4}, CPU threads={4,8,16}, and both
+CPU/Vulkan Target placements (144 combinations). The thread gene controls the
+CPU model: Draft for Vulkan Target, Target for CPU Target. GPU host work remains
+at four threads. Kernel accuracy, model pair, nodes=16, tree KV, disposable CPU
+thread pools, and context capacity=4096 are fixed. F counts predicted verification
+outcomes prepared by SSD; it is not a token-tree branching factor.
+
+```sh
+python3 scripts/evolve_ssd.py --binary build-vulkan/haste-cli \
+  --target /path/to/target.gguf --draft /path/to/draft.gguf \
+  --math-sample /path/to/prepared-math.json \
+  --budget 12 --population 6 --offspring 3 --finalists 2 --repeats 3 \
+  --output results/evolution
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+The default code scenario is the unchanged primary suite (three prompts, 128
+tokens); optional math uses the first two supplied questions with a 512-token
+cap. Both scenarios are **tuning sets**, including their finalist measurements.
+Math gold answers are scored for reporting only, never used in selection. This
+is not a held-out accuracy or adaptation experiment. Use another `--code-suite`
+with `tokens` and `cases: [{id, prompt}]` to tune a different context/request
+distribution; use a new output directory for each model/load/workload regime.
+
+The initial population includes K2/F1 and K4/F1 anchors plus placement, depth,
+fanout, and thread-count alternatives. Each generation selects parents with
+three-way tournaments, crosses genes uniformly, mutates at least one gene, and
+introduces a random immigrant. Elitist survival retains the best measured
+population. Search avoids duplicate configurations and obeys a unique-candidate
+budget; the default is 6+3+3 evaluations per scenario. `--seed` fixes stochastic
+choices, but measured noise can still change the later search trajectory.
+
+Fitness is log(pooled candidate decode throughput / current-generation GPU AR
+throughput), using total tokens / total decode time across all scenario prompts.
+Candidates must pass every prompt. Failed runs and any token mismatch are
+ineligible. In addition to same-backend AR, this runner requires **exact GPU AR
+output** for CPU placement, so comparisons preserve the primary benchmark's
+generation contract. Other CPU configurations may be correct on their own
+backend but excluded by this stricter requirement.
+
+The top two search finalists are frozen before independent measurements, then
+repeated three times with GPU AR, fixed K2/F1, and static K4/F1 anchors. Duplicate
+anchors are measured only once per repeat. Trials are randomized within each
+repeat. Final selection maximizes mean paired log speedup minus one standard
+error across repeat blocks. This is a variability penalty, **not a statistical
+confidence bound**; all repetitions must pass correctness. GPU AR remains an
+eligible fallback. Confirmation reduces one-shot winner noise without making
+the reused prompts held-out data.
+The reported `best` therefore maximizes this penalized score, not necessarily
+the largest unpenalized `actions[...].pooled_tps`; inspect both when differences
+are small. In the first AMD math run, this distinction changed the selection.
+
+Artifacts include source snapshots/hashes, binary hash, raw model identities,
+commands, before/after host load and available-memory snapshots, per-generation
+lineage/survivors, frozen shortlists, repeated measurements, and
+`code-best.json`/`gsm8k-best.json` with deployable `best_options`. Final JSON
+reports pooled rates, repeat dispersion, separate tuning cost, and an approximate
+number of future requests needed to repay tuning wall time using measured
+generation-time savings over K2/F1. This amortization estimate excludes warmup,
+assumes the same request mix/load, and is not an online speedup measurement.
+
+`--max-search-seconds` optionally stops search between generations, while
+`--timeout` limits each subprocess. Controls, warmup, and confirmation are outside
+the unique SSD candidate budget; the time limit does not interrupt a generation
+or skip final confirmation. Existing result directories are never overwritten.
+The returned configuration is the best confirmed candidate under this budget
+and output contract, not a global optimum. The runtime does not yet change K/F,
+migrate models, or rerun search automatically during a request.
+
+### Portable evolutionary search module
+
+The search algorithm is a standalone, standard-library-only Python package in
+[`python/haste_tuning`](python/haste_tuning). It requires Python 3.10 or later and
+has no AMD, Vulkan, model, CLI, or benchmark dependencies. The existing command
+above runs directly from the checkout without installation. For another project,
+install the package into that project's environment:
+
+```sh
+python3 -m pip install /path/to/haste/python
+# Runnable example with synthetic costs, no accelerator required:
+python3 /path/to/haste/python/examples/tune_synthetic.py
+```
+
+The boundaries are:
+
+| Component | Responsibility |
+|---|---|
+| `python/haste_tuning/evolution.py` | Discrete search space, initialization, tournament selection, crossover, mutation, immigrants, elite survival, deduplication and candidate budget |
+| `scripts/ssd_tuning.py` | Current CPU/Vulkan candidate fields, feasible K/F/thread choices, seed configurations, runtime constraints and CLI option mapping |
+| `scripts/evolve_ssd.py` | Running measurements, current-generation AR controls, correctness gates, fitness, wall-time limits, repeated confirmation and experiment artifacts |
+
+To port to another device, define an immutable/hashable candidate type and a
+`DiscreteSpace(axes, factory=..., encode=..., key=..., valid=...)`. The factory
+accepts gene keyword arguments; the encoder returns the same gene dictionary.
+Keys must be unique stable strings. `valid(candidate)` excludes unsupported or
+resource-infeasible combinations. Axes can have different names and values from
+the SSD adapter, including single-value axes. The finite Cartesian space is
+enumerated at construction, so keep it bounded.
+
+The core uses an **ask/tell** interface; the caller owns evaluation:
+
+```python
+import random
+from haste_tuning import EvolutionSearch
+
+search = EvolutionSearch(
+    space, population_size=6, budget=12, offspring_size=3,
+    seeds=known_good_configs, rng=random.Random(20261201),
+)
+while (batch := search.ask()) is not None:
+    # Configure, warm up, measure and validate each candidate on your backend.
+    scores = {candidate: evaluate(candidate) for candidate in batch.candidates}
+    search.tell(scores)
+shortlist = search.ranked()[:2]
+```
+
+`evaluate` returns a finite score to **maximize**, or `None` for a failed or
+incorrect trial. For latency minimization, return negative latency. Rejected
+trials consume budget but cannot appear in `ranked()` or `best`; `best` is `None`
+until an eligible result exists. `tell` requires the complete pending batch and
+rejects missing/extra/nonfinite scores without changing state. Repeated `ask`
+calls return the same pending candidates without consuming randomness. Stop
+between batches for an external time limit; `tell` never prepares the next
+generation. Population size must be at least one and no greater than the budget,
+and the budget cannot exceed the feasible space size.
+
+Use `batch.generation`, `batch.lineage`, `search.population` and
+`search.evaluated_count` for logging. Independently remeasure the shortlist and
+a baseline before selecting a deployable configuration; `search.best` is only
+the best search measurement. Objective design, timing noise, model correctness,
+device synchronization, and resource telemetry remain backend responsibilities.
+The complete [synthetic example](python/examples/tune_synthetic.py) demonstrates
+different gene names and a resource constraint; it is not a new hardware backend.
+AMD's CLI, 144-candidate space and scoring policy are unchanged. New experiment
+manifests snapshot the core package and adapter as well as the runner.

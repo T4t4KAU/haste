@@ -1,6 +1,7 @@
 build*/
 results/
 __pycache__/
+*.egg-info/
 work/
 models/
 
